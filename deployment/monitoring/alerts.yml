@@ -1,0 +1,15 @@
+groups:
+  - name: collab
+    rules:
+      - alert: CollabDown
+        expr: up{job="collab"} == 0
+        for: 2m
+        annotations: { summary: "{{ $labels.service }} ({{ $labels.instance }}) does not answer" }
+      - alert: CollabServerErrors
+        expr: sum(rate(http_server_requests_seconds_count{job="collab",status=~"5.."}[5m])) / sum(rate(http_server_requests_seconds_count{job="collab"}[5m])) > 0.05
+        for: 5m
+        annotations: { summary: "More than 5% of the requests fail" }
+      - alert: CollabDatabasePoolExhausted
+        expr: hikaricp_connections_pending{job="collab"} > 0
+        for: 2m
+        annotations: { summary: "{{ $labels.service }} ({{ $labels.instance }}) waits for database connections" }

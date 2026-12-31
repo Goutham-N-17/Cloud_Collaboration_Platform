@@ -1,0 +1,113 @@
+spring:
+  application.name: collab-backend
+  main.banner-mode: "off"
+  datasource:
+    url: ${COLLAB_DB_URL:jdbc:postgresql://localhost:5432/collab}
+    username: ${COLLAB_DB_USER:collab}
+    password: ${COLLAB_DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: ${COLLAB_DB_POOL_SIZE:15}
+      connection-timeout: 5000
+  jpa:
+    open-in-view: false
+    hibernate.ddl-auto: validate
+    properties.hibernate.jdbc.time_zone: UTC
+  data.redis:
+    host: ${COLLAB_REDIS_HOST:localhost}
+    port: ${COLLAB_REDIS_PORT:6379}
+    password: ${COLLAB_REDIS_PASSWORD:}
+    timeout: 3s
+  mail:
+    host: ${COLLAB_MAIL_HOST:localhost}
+    port: ${COLLAB_MAIL_PORT:1025}
+    username: ${COLLAB_MAIL_USER:}
+    password: ${COLLAB_MAIL_PASSWORD:}
+    properties.mail.smtp: { connectiontimeout: 5000, timeout: 5000, writetimeout: 5000 }
+  servlet.multipart.enabled: false
+  task.scheduling.pool.size: 6
+
+server:
+  port: ${COLLAB_PORT:8080}
+  shutdown: graceful
+  forward-headers-strategy: none
+  error.include-message: never
+
+management:
+  # Health and metrics are served on a separate port that the ingress never routes.
+  server.port: ${COLLAB_MANAGEMENT_PORT:8081}
+  endpoints.web.exposure.include: health,prometheus
+  endpoint.health:
+    probes.enabled: true
+    show-details: never
+    group:
+      readiness.include: readinessState,db,redis
+      liveness.include: livenessState
+  health.mail.enabled: false
+  metrics.tags.application: ${spring.application.name}
+
+logging.pattern.level: "%5p [corr=%X{correlationId:-}]"
+
+springdoc:
+  api-docs.enabled: ${COLLAB_API_DOCS:true}
+  swagger-ui.enabled: ${COLLAB_API_DOCS:true}
+
+collab:
+  # api: serves users. worker: executes background tasks. all: both (local development).
+  role: ${COLLAB_ROLE:all}
+  public-url: ${COLLAB_PUBLIC_URL:http://localhost:5173}
+  security:
+    # Signs access tokens and download tickets; at least 32 characters.
+    signing-secret: ${COLLAB_SIGNING_SECRET:}
+    # Shared only with QueueForge workers, which call the internal task endpoint.
+    internal-token: ${COLLAB_INTERNAL_TOKEN:}
+    access-token-ttl: 10m
+    refresh-token-ttl: 14d
+    reset-token-ttl: 30m
+    download-ticket-ttl: 60s
+    secure-cookies: ${COLLAB_SECURE_COOKIES:true}
+    trusted-proxy: ${COLLAB_TRUSTED_PROXY:false}
+    # Accounts one address may create.
+    registrations-per-hour: ${COLLAB_REGISTRATIONS_PER_HOUR:20}
+  storage:
+    endpoint: ${COLLAB_S3_ENDPOINT:http://localhost:9000}
+    region: ${COLLAB_S3_REGION:us-east-1}
+    bucket: ${COLLAB_S3_BUCKET:collab-files}
+    access-key: ${COLLAB_S3_ACCESS_KEY:}
+    secret-key: ${COLLAB_S3_SECRET_KEY:}
+  upload:
+    part-size: 8388608
+    max-file-size: ${COLLAB_MAX_FILE_BYTES:5368709120}
+    session-ttl: 24h
+    finalize-lease: 2m
+    max-active-sessions: 50
+  quota:
+    personal-bytes: ${COLLAB_PERSONAL_QUOTA_BYTES:10737418240}
+    team-bytes: ${COLLAB_TEAM_QUOTA_BYTES:21474836480}
+  retention:
+    trash: 30d
+    max-versions: 50
+  jobs:
+    # local: the application runs tasks itself. queueforge: tasks go through QueueForge.
+    mode: ${COLLAB_JOBS_MODE:local}
+    max-attempts: 3
+    poll-interval-ms: 500
+    maintenance-interval-ms: 60000
+    queueforge:
+      url: ${COLLAB_QUEUEFORGE_URL:http://localhost:8080}
+      api-key: ${COLLAB_QUEUEFORGE_API_KEY:}
+      queue: ${COLLAB_QUEUEFORGE_QUEUE:default}
+  scanner:
+    # signature: detects only the EICAR test file (development). clamav: a clamd daemon.
+    mode: ${COLLAB_SCANNER:signature}
+    host: ${COLLAB_CLAMAV_HOST:localhost}
+    port: ${COLLAB_CLAMAV_PORT:3310}
+  calls:
+    ringing-timeout: 30s
+    connecting-timeout: 30s
+    reconnect-timeout: 30s
+    presence-ttl: 45s
+    sweep-interval-ms: 2000
+    turn-secret: ${COLLAB_TURN_SECRET:}
+    # Comma-separated, for example stun:host:3478 and turn:host:3478?transport=udp
+    stun-urls: ${COLLAB_STUN_URLS:}
+    turn-urls: ${COLLAB_TURN_URLS:}

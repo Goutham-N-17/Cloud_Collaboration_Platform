@@ -1,0 +1,18 @@
+# The web pages come from CloudForge instead of the web container. The CloudForge gateway listens
+# only on the loopback address of the host, so the entrance has to run in the host's network.
+services:
+  web: { profiles: [unused] }
+  api:
+    ports: ["127.0.0.1:${API_LOOPBACK_PORT:-18088}:8080"]
+    networks: [data, app, edge]
+  edge:
+    network_mode: host
+    networks: !reset null
+    ports: !reset null
+    environment:
+      EDGE_PORT: ${SITE_PORT:-8088}
+      API_UPSTREAM: 127.0.0.1:${API_LOOPBACK_PORT:-18088}
+      WEB_UPSTREAM: ${CLOUDFORGE_GATEWAY:-127.0.0.1:8090}
+      WEB_PREFIX: /apps/${CLOUDFORGE_PROJECT:-collab}/${CLOUDFORGE_APP:-web}
+    depends_on: !override
+      api: { condition: service_healthy }

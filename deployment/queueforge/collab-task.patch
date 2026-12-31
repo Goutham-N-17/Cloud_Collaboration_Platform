@@ -1,0 +1,121 @@
+--- a/queueforge-common/src/main/java/com/queueforge/common/jobtype/JobTypeCatalog.java
++++ b/queueforge-common/src/main/java/com/queueforge/common/jobtype/JobTypeCatalog.java
+@@ -30,6 +30,7 @@
+     public static final String COMPRESS_FILE = "COMPRESS_FILE";
+     public static final String CONVERT_DOCUMENT = "CONVERT_DOCUMENT";
+     public static final String GENERATE_REPORT = "GENERATE_REPORT";
++    public static final String COLLAB_TASK = "COLLAB_TASK";
+ 
+     private final Map<String, JobTypeDefinition> definitions;
+ 
+@@ -97,7 +98,12 @@
+                 new JobTypeDefinition(GENERATE_REPORT,
+                         "Builds a job activity report for the submitting client from QueueForge's own records.",
+                         SideEffectSafety.IDEMPOTENT,
+-                        List.of(requiredInt("windowHours", 1, 720)))
++                        List.of(requiredInt("windowHours", 1, 720))),
++                new JobTypeDefinition(COLLAB_TASK,
++                        "Runs one background task of the collaboration platform by its ID.",
++                        SideEffectSafety.IDEMPOTENT,
++                        List.of(requiredString("taskId", 36),
++                                requiredString("taskType", 50)))
+         ));
+     }
+ 
+--- a/queueforge-worker/src/main/java/com/queueforge/worker/handler/builtin/CollabTaskHandler.java
++++ b/queueforge-worker/src/main/java/com/queueforge/worker/handler/builtin/CollabTaskHandler.java
+@@ -0,0 +1,94 @@
++package com.queueforge.worker.handler.builtin;
++
++import com.fasterxml.jackson.core.JsonProcessingException;
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.queueforge.common.jobtype.JobTypeCatalog;
++import com.queueforge.common.model.ErrorCode;
++import com.queueforge.worker.handler.JobContext;
++import com.queueforge.worker.handler.JobExecutionException;
++import com.queueforge.worker.handler.JobHandler;
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.stereotype.Component;
++
++import java.io.IOException;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.net.http.HttpTimeoutException;
++import java.time.Duration;
++import java.util.UUID;
++
++/**
++ * Runs one task of the collaboration platform by calling its worker. The address comes from the
++ * configuration of this worker and never from the job, so a client cannot choose where to connect.
++ * The platform applies every task at most once, which makes repeated attempts safe.
++ */
++@Component
++public class CollabTaskHandler implements JobHandler {
++
++    private static final String PHASE = "CALL_COLLAB_WORKER";
++
++    private final HttpClient http = HttpClient.newBuilder()
++            .version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(5)).build();
++    private final ObjectMapper json;
++    private final String url;
++    private final String token;
++
++    public CollabTaskHandler(ObjectMapper json, @Value("${COLLAB_WORKER_URL:}") String url,
++                             @Value("${COLLAB_INTERNAL_TOKEN:}") String token) {
++        this.json = json;
++        this.url = url;
++        this.token = token;
++    }
++
++    @Override
++    public String jobType() {
++        return JobTypeCatalog.COLLAB_TASK;
++    }
++
++    @Override
++    public JsonNode handle(JobContext ctx) throws InterruptedException {
++        ctx.phase(PHASE);
++        if (url.isBlank()) {
++            throw new JobExecutionException(ErrorCode.DEPENDENCY_UNAVAILABLE, PHASE, "WORKER_NOT_CONFIGURED: No collaboration worker is configured");
++        }
++        UUID task;
++        try {
++            task = UUID.fromString(ctx.payload().get("taskId").asText());
++        } catch (IllegalArgumentException e) {
++            throw new JobExecutionException(ErrorCode.INVALID_PAYLOAD, PHASE, "INVALID_TASK: taskId is not a UUID");
++        }
++        Duration limit = ctx.remaining().minusSeconds(1);
++        if (!limit.isPositive()) {
++            ctx.checkCancelled();
++            limit = Duration.ofSeconds(1);
++        }
++        HttpRequest request = HttpRequest.newBuilder(URI.create(url + "/internal/v1/tasks/" + task))
++                .header("X-Internal-Token", token).header("X-Correlation-Id", String.valueOf(ctx.correlationId()))
++                .timeout(limit).POST(HttpRequest.BodyPublishers.noBody()).build();
++        HttpResponse<String> answer;
++        try {
++            answer = http.send(request, HttpResponse.BodyHandlers.ofString());
++        } catch (HttpTimeoutException e) {
++            throw new JobExecutionException(ErrorCode.DEPENDENCY_TIMEOUT, PHASE, "WORKER_TIMEOUT: The worker did not finish in time", e);
++        } catch (IOException e) {
++            throw new JobExecutionException(ErrorCode.DEPENDENCY_UNAVAILABLE, PHASE, "WORKER_UNREACHABLE: The worker could not be reached", e);
++        }
++        JsonNode body = read(answer.body());
++        if (answer.statusCode() == 200) {
++            return body;
++        }
++        String reason = body.path("code").asText("WORKER_ERROR") + ": " + body.path("message").asText("The worker answered " + answer.statusCode());
++        throw new JobExecutionException(answer.statusCode() == 422 ? ErrorCode.PERMANENT_HANDLER_ERROR : ErrorCode.DEPENDENCY_UNAVAILABLE, PHASE, reason);
++    }
++
++    private JsonNode read(String body) {
++        try {
++            return json.readTree(body);
++        } catch (JsonProcessingException e) {
++            return json.createObjectNode();
++        }
++    }
++}
