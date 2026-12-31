@@ -8,7 +8,7 @@ let status: UploadSession['status'];
 let failures: (request: string) => Response | 'offline' | undefined;
 let requests: string[];
 let running = 0;
-let mostRunning = 0;
+let answer: Promise<void> | undefined;
 
 const size = 45;
 const file = new File([new Uint8Array(size).map((_, i) => i)], 'data.bin');
@@ -23,12 +23,13 @@ beforeEach(() => {
   status = 'UPLOADING';
   failures = () => undefined;
   requests = [];
-  running = mostRunning = 0;
+  running = 0;
+  answer = undefined;
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const name = `${init.method} ${url.replace('/api/v1', '')}`;
     requests.push(name);
-    mostRunning = Math.max(mostRunning, ++running);
-    await new Promise((r) => setTimeout(r, 1));
+    running++;
+    await (name.startsWith('PUT') && answer ? answer : new Promise((r) => setTimeout(r, 1)));
     running--;
     init.signal?.throwIfAborted();
     const failure = failures(name);
@@ -49,12 +50,18 @@ const create = (existing?: UploadSession) => new Upload(file, { parentId: 'p' },
 const puts = () => requests.filter((r) => r.startsWith('PUT'));
 
 test('sends every part once, a few at a time', async () => {
+  let release = () => {};
+  answer = new Promise((r) => { release = r; });
   const upload = create();
-  await upload.run();
+  const done = upload.run();
+  await vi.waitFor(() => expect(running).toBe(3));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(puts()).toHaveLength(3);
+  release();
+  await done;
   expect(upload.progress).toMatchObject({ state: 'done', sentBytes: size, fileId: 'f1' });
   expect(new Set(puts()).size).toBe(5);
   expect(puts()).toHaveLength(5);
-  expect(mostRunning).toBe(3);
 });
 
 test('tries again after temporary failures', async () => {
