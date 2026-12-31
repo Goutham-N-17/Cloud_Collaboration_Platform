@@ -1,0 +1,22 @@
+# Added to QueueForge's own compose.yaml: images with the COLLAB_TASK job type, and the internal
+# network shared with the collaboration platform. The API is published on this machine only.
+services:
+  migrate: { image: "collab-queueforge-api:local" }
+  api:
+    image: collab-queueforge-api:local
+    ports: !override ["127.0.0.1:${API_PORT:-8090}:8080"]
+    networks:
+      backend: {}
+      edge: {}
+      collab-jobs: { aliases: [queueforge-api] }
+  worker:
+    image: collab-queueforge-worker:local
+    environment:
+      COLLAB_WORKER_URL: http://collab-worker:8080
+      COLLAB_INTERNAL_TOKEN: ${COLLAB_INTERNAL_TOKEN:?Run up.sh}
+    networks:
+      backend: {}
+      collab-jobs: {}
+
+networks:
+  collab-jobs: { external: true }

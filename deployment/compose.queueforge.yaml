@@ -1,0 +1,9 @@
+# Sends background tasks through QueueForge. Written for: queueforge/up.sh
+services:
+  worker:
+    environment:
+      COLLAB_JOBS_MODE: queueforge
+      COLLAB_QUEUEFORGE_URL: http://queueforge-api:8080
+      COLLAB_QUEUEFORGE_API_KEY: ${QUEUEFORGE_API_KEY:?Run queueforge/up.sh first}
+    networks:
+      jobs: { aliases: [collab-worker] }

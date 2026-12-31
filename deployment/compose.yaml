@@ -1,0 +1,182 @@
+# The whole platform on one machine.
+#   ./scripts/init-env.sh && docker compose up -d --build --wait
+# PostgreSQL, Redis and the object storage are reachable only from the internal network.
+name: collab
+
+x-backend: &backend
+  image: collab-backend:${COLLAB_VERSION:-local}
+  environment: &backend-env
+    COLLAB_DB_URL: jdbc:postgresql://postgres:5432/collab
+    COLLAB_DB_USER: collab
+    COLLAB_DB_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init-env.sh first}
+    COLLAB_REDIS_HOST: redis
+    COLLAB_REDIS_PASSWORD: ${REDIS_PASSWORD:?Run scripts/init-env.sh first}
+    COLLAB_S3_ENDPOINT: http://storage:7070
+    COLLAB_S3_ACCESS_KEY: ${S3_ACCESS_KEY:?Run scripts/init-env.sh first}
+    COLLAB_S3_SECRET_KEY: ${S3_SECRET_KEY:?Run scripts/init-env.sh first}
+    COLLAB_MAIL_HOST: ${MAIL_HOST:-mail}
+    COLLAB_MAIL_PORT: ${MAIL_PORT:-1025}
+    COLLAB_MAIL_USER: ${MAIL_USER:-}
+    COLLAB_MAIL_PASSWORD: ${MAIL_PASSWORD:-}
+    COLLAB_SIGNING_SECRET: ${SIGNING_SECRET:?Run scripts/init-env.sh first}
+    COLLAB_INTERNAL_TOKEN: ${INTERNAL_TOKEN:?Run scripts/init-env.sh first}
+    COLLAB_PUBLIC_URL: ${PUBLIC_URL:?Run scripts/init-env.sh first}
+    COLLAB_SECURE_COOKIES: ${SECURE_COOKIES:-true}
+    COLLAB_TRUSTED_PROXY: "true"
+    COLLAB_REGISTRATIONS_PER_HOUR: ${REGISTRATIONS_PER_HOUR:-20}
+    COLLAB_API_DOCS: "false"
+    COLLAB_TURN_SECRET: ${TURN_SECRET:?Run scripts/init-env.sh first}
+    COLLAB_STUN_URLS: ${STUN_URLS:-}
+    COLLAB_TURN_URLS: ${TURN_URLS:-}
+    COLLAB_SCANNER: ${SCANNER:-signature}
+    COLLAB_CLAMAV_HOST: clamav
+    COLLAB_JOBS_MODE: ${JOBS_MODE:-local}
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  stop_grace_period: 40s
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17.12
+    environment:
+      POSTGRES_DB: collab
+      POSTGRES_USER: collab
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init-env.sh first}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U collab -d collab"], interval: 3s, timeout: 3s, retries: 20 }
+    networks: [data]
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.5-alpine
+    command: ["sh", "-c", "exec redis-server --save '' --appendonly no --requirepass \"$$REDISCLI_AUTH\""]
+    environment: { REDISCLI_AUTH: "${REDIS_PASSWORD:?Run scripts/init-env.sh first}" }
+    healthcheck: { test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"], interval: 3s, timeout: 3s, retries: 20 }
+    networks: [data]
+    restart: unless-stopped
+
+  storage:
+    image: versity/versitygw:v1.12.0
+    command: ["--port", ":7070", "--health", "/health", "posix", "/data"]
+    environment:
+      ROOT_ACCESS_KEY: ${S3_ACCESS_KEY:?Run scripts/init-env.sh first}
+      ROOT_SECRET_KEY: ${S3_SECRET_KEY:?Run scripts/init-env.sh first}
+    volumes: [objects:/data]
+    healthcheck: { test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:7070/health"], interval: 3s, timeout: 3s, retries: 20 }
+    networks: [data]
+    restart: unless-stopped
+
+  # Catches all e-mail for development. Set MAIL_HOST to a real server for anything else.
+  mail:
+    image: axllent/mailpit:v1.27
+    ports: ["127.0.0.1:${MAILPIT_PORT:-8025}:8025"]
+    networks: [data, edge]
+    restart: unless-stopped
+
+  api:
+    <<: *backend
+    build: ../backend
+    environment: { <<: *backend-env, COLLAB_ROLE: api }
+    mem_limit: 768m
+    depends_on: &ready
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      storage: { condition: service_healthy }
+    networks: [data, app]
+
+  worker:
+    <<: *backend
+    environment: { <<: *backend-env, COLLAB_ROLE: worker }
+    mem_limit: 1g
+    # The API applies the database migrations first.
+    depends_on: { <<: *ready, api: { condition: service_healthy } }
+    networks: [data, jobs, edge]
+
+  web:
+    image: collab-web:${COLLAB_VERSION:-local}
+    build: ../frontend
+    networks: [app]
+    restart: unless-stopped
+
+  edge:
+    image: collab-web:${COLLAB_VERSION:-local}
+    pull_policy: never
+    environment:
+      EDGE_PORT: 8080
+      EDGE_RESOLVER: 127.0.0.11
+      API_UPSTREAM: api:8080
+      WEB_UPSTREAM: web:8080
+      WEB_PREFIX: ""
+      CSP_SOCKET: ${CSP_SOCKET:-}
+    volumes: [./edge:/etc/nginx/templates:ro]
+    ports: ["${SITE_BIND:-127.0.0.1}:${SITE_PORT:-8088}:8080"]
+    depends_on:
+      api: { condition: service_healthy }
+      web: { condition: service_healthy }
+    healthcheck: { test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:$${EDGE_PORT}/"], interval: 5s, timeout: 3s, retries: 12 }
+    networks: [app, edge]
+    restart: unless-stopped
+
+  # Relays calls between networks that cannot reach each other. It has a network of its own, and
+  # may relay only to itself, so nobody can use it to reach other services.
+  turn:
+    image: coturn/coturn:4.7.0-alpine
+    command:
+      - --log-file=stdout
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?Run scripts/init-env.sh first}
+      - --realm=collab
+      - --fingerprint
+      - --no-tls
+      - --no-dtls
+      - --no-multicast-peers
+      - --min-port=49160
+      - --max-port=49260
+      - --user-quota=12
+      - --total-quota=100
+      - --relay-ip=${TURN_ADDRESS:-172.29.78.10}
+      - --allowed-peer-ip=${TURN_ADDRESS:-172.29.78.10}
+      - --denied-peer-ip=0.0.0.0-255.255.255.255
+      - --denied-peer-ip=::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+    ports:
+      - "${SITE_BIND:-127.0.0.1}:3478:3478/tcp"
+      - "${SITE_BIND:-127.0.0.1}:3478:3478/udp"
+    networks: { turn: { ipv4_address: "${TURN_ADDRESS:-172.29.78.10}" } }
+    restart: unless-stopped
+
+  # Real malware scanning: set SCANNER=clamav and start with --profile clamav. Needs about 2 GB of memory.
+  clamav:
+    image: clamav/clamav:1.4
+    profiles: [clamav]
+    volumes:
+      - clamdb:/var/lib/clamav
+      - ./clamav/clamd.conf:/etc/clamav/clamd.conf:ro
+    # The check in the image asks "localhost", which is an IPv6 address there. The first start downloads the signatures.
+    healthcheck: { test: ["CMD-SHELL", "echo PING | nc 127.0.0.1 3310 | grep -q PONG"], interval: 10s, timeout: 5s, start_period: 6m, retries: 3 }
+    networks: [data, edge]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
+    volumes:
+      - ./monitoring:/etc/prometheus:ro
+      - metrics:/prometheus
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9095}:9090"]
+    networks: [data, edge]
+    restart: unless-stopped
+
+networks:
+  data: { internal: true }
+  app: { internal: true }
+  jobs: { internal: true, name: collab-jobs }
+  edge: {}
+  turn: { ipam: { config: [{ subnet: "${TURN_SUBNET:-172.29.78.0/24}" }] } }
+
+volumes:
+  pgdata:
+  objects:
+  clamdb:
+  metrics:

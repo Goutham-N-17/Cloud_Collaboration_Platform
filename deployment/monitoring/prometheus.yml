@@ -1,0 +1,8 @@
+global: { scrape_interval: 15s }
+rule_files: [alerts.yml]
+scrape_configs:
+  - job_name: collab
+    metrics_path: /actuator/prometheus
+    # Finds every container of a service, also after "docker compose up --scale api=2".
+    dns_sd_configs: [{ names: [api, worker], type: A, port: 8081, refresh_interval: 15s }]
+    relabel_configs: [{ source_labels: [__meta_dns_name], target_label: service }]
